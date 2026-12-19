@@ -1,38 +1,12 @@
-# BPMN Diagram PR Preview GitHub Action
+# BPMN Diagram PR Preview
 
-This action automatically generates visual previews of BPMN diagram changes in pull requests. It detects modified or added BPMN files, renders them as images, and posts the visual comparisons as PR comments.
+The action renders PNG previews of new and changed BPMN diagrams on pull requests. It skips changes that produce identical images.
 
-## Usage
+## Download previews from GitHub Actions
 
-To integrate with your Actions pipeline, specify the name of this repository with a branch or tag number (`main` is recommended) as a `step` within your `workflow.yml` file.
+Set `artifact_name` to keep previews in the calling repository. The action posts a link to a ZIP file in the pull request. Reviewers sign in to GitHub with read access to the repository. The link expires with the artifact under the repository's retention policy.
 
-**Important**: Your **calling workflow** needs `pull-requests: write` permission since this action automatically creates PR comments. The action inherits permissions from the workflow that calls it.
-
-Inside your `.github/workflows/workflow.yml` file:
-
-```yaml
-steps:
-  - name: BPMN Diagram PR Preview
-    uses: your-org/github-actions-library/bpmn-diagram-pr-preview@main
-    with:
-      image_store_api_key: "your-api-key-here"
-```
-
-## Arguments
-
-This Action supports inputs from the user. These inputs are listed in the table below:
-
-| Input                 | Description         | Required |
-| :-------------------- | :------------------ | :------: |
-| `image_store_api_key` | Image store API key | Required |
-
-## Outputs
-
-| Output          | Description                                                      |
-| :-------------- | :--------------------------------------------------------------- |
-| `uploaded_urls` | JSON object mapping BPMN file paths to their uploaded image URLs |
-
-### Example full `workflow.yml` using this Action
+The ZIP preserves the repository paths under `after/` for new and changed diagrams and under `before/` for the previous versions of changed diagrams. It contains only PNGs. If no preview changed, the action skips the upload and comment.
 
 ```yaml
 name: Show Diagram Changes
@@ -44,30 +18,36 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write # Required for creating PR comments
+  pull-requests: write
 
 jobs:
   show-visual-diagram-changes:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 2
 
-      - name: Add BPMN Diagram visual changes to PR
-        uses: sartography/github-actions-library/bpmn-diagram-pr-preview@main
+      - uses: sartography/github-actions-library/bpmn-diagram-pr-preview@main
         with:
-          image_store_api_key: "your-api-key-here"
+          artifact_name: bpmn-previews
 ```
 
-## How it works
+## Show inline images
 
-1. **File Detection**: Uses `git diff` to identify added or modified BPMN files between the base and head commits
-2. **Content Retrieval**: Uses `git show` to get the file contents from both commits
-3. **Image Rendering**: Converts BPMN files to PNG images using the `bpmn-to-image` library
-4. **Upload**: Uploads the generated images to the specified image store API
-5. **PR Comment**: Adds a comment to the PR indicating what has changed
-6. **Output**: Returns a JSON mapping of file paths to their uploaded image URLs
+To upload previews to the external image store and embed them in a pull request comment, supply its API key.
 
-The action handles both newly added files (where only the "after" image is generated) and modified files (where both "before" and "after" images are generated for comparison).
+```yaml
+- uses: sartography/github-actions-library/bpmn-diagram-pr-preview@main
+  with:
+    image_store_api_key: ${{ secrets.IMAGE_STORE_API_KEY }}
+```
+
+If you supply both inputs, the action uses only GitHub Actions storage.
+
+## Outputs
+
+| Output | Description |
+| --- | --- |
+| `artifact_url` | Download link for the ZIP, empty when no artifact was uploaded. |
+| `uploaded_urls` | JSON mapping of BPMN paths to inline image URLs, or `{}` for artifacts and empty previews. |

@@ -1,7 +1,8 @@
 import { convertAll } from "bpmn-to-image";
 import fs from "fs/promises";
 import path from "path";
-import { execSync } from "child_process";
+import { execFileSync } from "child_process";
+import { tmpdir } from "os";
 import FormData from "form-data";
 import fetch from "node-fetch";
 import crypto from "crypto";
@@ -138,22 +139,21 @@ async function main() {
     }
   }).filter(entry => entry.path && entry.path.trim() !== ''); // Filter out empty paths
   
-  const bpmnFilePaths = bpmnFileEntries.map(entry => entry.path);
   const BASE_SHA = process.env.BASE_SHA;
   const HEAD_SHA = process.env.HEAD_SHA;
-  const TEMP_DIR = "output";
+  const artifactDir = process.env.BPMN_ARTIFACT_DIR;
 
   if (!BASE_SHA || !HEAD_SHA) {
     console.error("Error: BASE_SHA and HEAD_SHA environment variables must be set.");
     process.exit(1);
   }
 
-  if (bpmnFilePaths.length === 0) {
+  if (bpmnFileEntries.length === 0) {
     console.error("No BPMN files provided to render.");
     process.stdout.write(JSON.stringify({}));
     process.exit(0);
   }
-  await fs.mkdir(TEMP_DIR, { recursive: true });
+  const TEMP_DIR = await fs.mkdtemp(path.join(tmpdir(), "bpmn-render-"));
 
   const conversions = [];
   const filesToUpload = [];
@@ -161,7 +161,7 @@ async function main() {
   const finalOutput = {};
 
   try {
-    for (const bpmnFilePath of bpmnFilePaths) {
+    for (const { status, path: bpmnFilePath } of bpmnFileEntries) {
       const filename = path.basename(bpmnFilePath, ".bpmn");
       // Create unique temporary filenames to avoid clashes if basenames are identical
       const uniqueId = Math.random().toString(36).substring(2, 8); // Short unique ID
@@ -186,27 +186,30 @@ async function main() {
       let afterContentExists = false;
 
       // Try to get 'before' content from BASE_SHA
-      try {
-        const stdout = execSync(`git show ${BASE_SHA}:"${bpmnFilePath}"`, {
-          encoding: "utf8",
-          stdio: ["pipe", "pipe", "ignore"],
-        }); // Ignore stderr
-        await fs.writeFile(beforeBpmnTempPath, stdout);
-        conversions.push({
-          input: beforeBpmnTempPath,
-          outputs: [beforePngTempPath],
-        });
-        filesToUpload.push(beforePngTempPath);
-        beforeContentExists = true;
-      } catch (e) {
-        console.error(
-          `Warning: Could not retrieve 'before' content for ${bpmnFilePath} from ${BASE_SHA}. It might be a new file. Error: ${e.message.split("\n")[0]}`,
-        );
+      if (status !== "A") {
+        try {
+          const stdout = execFileSync("git", ["show", `${BASE_SHA}:${bpmnFilePath}`], {
+            encoding: "utf8",
+            stdio: ["pipe", "pipe", "ignore"],
+          }); // Ignore stderr
+          await fs.writeFile(beforeBpmnTempPath, stdout);
+          conversions.push({
+            input: beforeBpmnTempPath,
+            outputs: [beforePngTempPath],
+          });
+          filesToUpload.push(beforePngTempPath);
+          beforeContentExists = true;
+        } catch (e) {
+          if (artifactDir) throw e;
+          console.error(
+            `Warning: Could not retrieve 'before' content for ${bpmnFilePath} from ${BASE_SHA}. It might be a new file. Error: ${e.message.split("\n")[0]}`,
+          );
+        }
       }
 
       // Get 'after' content from HEAD_SHA (should always exist for changed/added files)
       try {
-        const stdout = execSync(`git show ${HEAD_SHA}:"${bpmnFilePath}"`, {
+        const stdout = execFileSync("git", ["show", `${HEAD_SHA}:${bpmnFilePath}`], {
           encoding: "utf8",
           stdio: ["pipe", "pipe", "ignore"],
         }); // Ignore stderr
@@ -218,6 +221,7 @@ async function main() {
         filesToUpload.push(afterPngTempPath);
         afterContentExists = true;
       } catch (e) {
+        if (artifactDir) throw e;
         console.error(
           `Error: Could not retrieve 'after' content for ${bpmnFilePath} from ${HEAD_SHA}. This should not happen. Error: ${e.message.split("\n")[0]}`,
         );
@@ -228,6 +232,7 @@ async function main() {
       }
 
       bpmnFileToPngMap[bpmnFilePath] = {
+        status,
         beforePng: beforeContentExists ? beforePngTempPath : null,
         afterPng: afterContentExists ? afterPngTempPath : null, // Should always be true if no error
       };
@@ -240,16 +245,13 @@ async function main() {
     } else {
       console.error("No valid BPMN files to render after content retrieval.");
       process.stdout.write(JSON.stringify({}));
-      process.exit(0);
+      return;
     }
 
-    console.error("Uploading rendered images to image store...");
-    const uploadedUrls = await uploadImages(filesToUpload);
+    const uploadedUrls = artifactDir ? null : await uploadImages(filesToUpload);
 
     for (const bpmnFilePath in bpmnFileToPngMap) {
       const pngPaths = bpmnFileToPngMap[bpmnFilePath];
-      const fileEntry = bpmnFileEntries.find(entry => entry.path === bpmnFilePath);
-      const status = fileEntry ? fileEntry.status : 'M';
       
       // Check if before and after images are identical (skip if they are)
       if (pngPaths.beforePng && pngPaths.afterPng) {
@@ -260,17 +262,28 @@ async function main() {
         }
       }
       
+      if (artifactDir) {
+        const pngPath = bpmnFilePath.replace(/\.bpmn$/, ".png");
+        for (const [side, image] of [["before", pngPaths.beforePng], ["after", pngPaths.afterPng]]) {
+          if (!image) continue;
+          const destination = path.join(artifactDir, side, pngPath);
+          await fs.mkdir(path.dirname(destination), { recursive: true });
+          await fs.copyFile(image, destination);
+        }
+        continue;
+      }
+
       finalOutput[bpmnFilePath] = {
         beforeUrl: pngPaths.beforePng ? uploadedUrls[pngPaths.beforePng] : null,
         afterUrl: pngPaths.afterPng ? uploadedUrls[pngPaths.afterPng] : null,
-        status: status,
+        status: pngPaths.status,
       };
     }
 
     process.stdout.write(JSON.stringify(finalOutput));
   } catch (err) {
     console.error("Failed to render or upload BPMN file(s):", err);
-    process.exit(1);
+    process.exitCode = 1;
   } finally {
     try {
       await fs.rm(TEMP_DIR, { recursive: true, force: true });
@@ -280,7 +293,7 @@ async function main() {
   }
   
   // Force process to exit to prevent hanging
-  process.exit(0);
+  process.exit(process.exitCode ?? 0);
 }
 
 main();
