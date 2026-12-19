@@ -28,9 +28,14 @@ runs:
           echo "is_pr=true" >> $GITHUB_OUTPUT
         fi
 
-    - name: Project setup
-      if: steps.check-event.outputs.is_pr == 'true'
-      uses: bpmn-io/actions/setup@latest
+    - name: Use the runner's Chrome sandbox
+      if: steps.check-event.outputs.is_pr == 'true' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        sandbox=/opt/google/chrome/chrome-sandbox
+        if [[ -x "$sandbox" ]]; then
+          echo "CHROME_DEVEL_SANDBOX=$sandbox" >> "$GITHUB_ENV"
+        fi
 
     - name: Use Node.js
       if: steps.check-event.outputs.is_pr == 'true'
