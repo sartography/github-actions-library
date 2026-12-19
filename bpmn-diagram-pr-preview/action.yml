@@ -4,13 +4,19 @@ author: "GitHub Actions Library"
 
 inputs:
   image_store_api_key:
-    description: "Image store API key"
-    required: true
+    description: "Image store API key for inline previews"
+    required: false
+  artifact_name:
+    description: "Save PNGs in this workflow artifact and link to it from the pull request"
+    required: false
 
 outputs:
   uploaded_urls:
     description: "JSON object mapping BPMN file paths to their uploaded image URLs"
     value: ${{ steps.render-and-upload.outputs.uploaded_urls }}
+  artifact_url:
+    description: "Download URL for the BPMN preview artifact, if created"
+    value: ${{ steps.upload.outputs.artifact-url }}
 
 runs:
   using: "composite"
@@ -66,22 +72,31 @@ runs:
         echo "$BPMN_FILES_LIST" >> $GITHUB_OUTPUT
         echo "EOF" >> $GITHUB_OUTPUT
 
-    - name: Render BPMN before and after and upload to image store
+    - name: Render BPMN previews
       if: steps.check-event.outputs.is_pr == 'true'
       id: render-and-upload
       shell: bash
       env:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        IMAGE_STORE_API_URL: "https://qsnszlmyxesikwhheaaq.supabase.co/functions/v1/image-store-api"
-        SUPABASE_ANON_KEY: ${{ inputs.image_store_api_key }}
+        BPMN_FILES_LIST: ${{ steps.get-bpmn-files.outputs.bpmn_files_list }}
+        ARTIFACT_NAME: ${{ inputs.artifact_name }}
+        SUPABASE_ANON_KEY: ${{ inputs.artifact_name == '' && inputs.image_store_api_key || '' }}
       run: |
-        echo "Starting BPMN rendering and upload"
-        BPMN_FILES_LIST="${{ steps.get-bpmn-files.outputs.bpmn_files_list }}"
         if [ -z "$BPMN_FILES_LIST" ]; then
           echo "No BPMN files to process. Skipping rendering and upload."
-          echo "uploaded_urls={}" >> $GITHUB_OUTPUT
+          echo "uploaded_urls={}" >> "$GITHUB_OUTPUT"
           exit 0
+        fi
+
+        if [[ -n "$ARTIFACT_NAME" ]]; then
+          BPMN_ARTIFACT_DIR=$(mktemp -d "$RUNNER_TEMP/bpmn-previews.XXXXXX")
+          export BPMN_ARTIFACT_DIR
+        elif [[ -n "$SUPABASE_ANON_KEY" ]]; then
+          export IMAGE_STORE_API_URL="https://qsnszlmyxesikwhheaaq.supabase.co/functions/v1/image-store-api"
+        else
+          echo "::error::Set artifact_name or image_store_api_key."
+          exit 1
         fi
 
         # Convert multi-line string to array of arguments, handling potential spaces in paths
@@ -95,23 +110,40 @@ runs:
         echo "Processing BPMN files: ${ARGS[@]}" >&2
 
         # Copy the script to workspace where node_modules was installed, then run it
-        cp ${{ github.action_path }}/scripts/render.mjs "$GITHUB_WORKSPACE/render.mjs"
+        cp "$GITHUB_ACTION_PATH/scripts/render.mjs" "$GITHUB_WORKSPACE/render.mjs"
         UPLOADED_URLS=$(cd "$GITHUB_WORKSPACE" && node render.mjs "${ARGS[@]}" | tail -n 1)
         echo "Uploaded URLs JSON: $UPLOADED_URLS" >&2
-        echo "uploaded_urls=$UPLOADED_URLS" >> $GITHUB_OUTPUT
+        echo "uploaded_urls=$UPLOADED_URLS" >> "$GITHUB_OUTPUT"
+        if [[ -n "$ARTIFACT_NAME" && -d "$BPMN_ARTIFACT_DIR/after" ]]; then
+          echo "artifact_dir=$BPMN_ARTIFACT_DIR" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Upload BPMN previews
+      id: upload
+      if: steps.render-and-upload.outputs.artifact_dir != ''
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.artifact_name }}
+        path: ${{ steps.render-and-upload.outputs.artifact_dir }}/**/*.png
+        include-hidden-files: true
+        if-no-files-found: error
 
     - name: Create PR comment with diagrams
-      if: steps.check-event.outputs.is_pr == 'true' && steps.render-and-upload.outputs.uploaded_urls != '{}'
+      if: steps.check-event.outputs.is_pr == 'true' && (steps.upload.outputs.artifact-url != '' || steps.render-and-upload.outputs.uploaded_urls != '{}')
       uses: actions/github-script@v7
       env:
+        ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
         UPLOADED_URLS_JSON: ${{ steps.render-and-upload.outputs.uploaded_urls }}
       with:
         script: |
           const uploadedUrls = JSON.parse(process.env.UPLOADED_URLS_JSON || '{}');
           let commentBody = `## BPMN Diagram Changes\n\n`;
 
-          if (Object.keys(uploadedUrls).length === 0) {
-            // This should not happen due to the if condition, but keeping as fallback
+          if (process.env.ARTIFACT_URL) {
+            const revision = context.payload.pull_request.head.sha.slice(0, 7);
+            commentBody += `[Download BPMN previews for ${revision} (ZIP)](${process.env.ARTIFACT_URL})\n\n`;
+            commentBody += 'New diagrams have an `after` image. Changed diagrams have both `before` and `after` images.';
+          } else if (Object.keys(uploadedUrls).length === 0) {
             return;
           } else {
             // Separate files by status and sort alphabetically
